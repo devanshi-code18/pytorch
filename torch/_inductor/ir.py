@@ -1710,10 +1710,19 @@ class Reduction(Loops):
             "argmin_with_value",
         )
 
+        # The split and the hint shortcuts below depend on numel_hint, so under
+        # batch_invariant a row would be reduced in a different order at another
+        # batch size. Reductions with output dims, keepdim=True ones included,
+        # never split and take their hint from the strides. x.sum() keeps its
+        # split; scans are not covered.
+        invariant_rows = (
+            config.batch_invariant and len(ranges) > 0 and reduction_type != "scan"
+        )
         should_split = reduction_type == "scan" or (
             not should_reduce_to_single_element
             and reduction_type not in arg_reduction_types
             and config.split_reductions
+            and not invariant_rows
         )
 
         if reduction_type == "dot":
@@ -1741,7 +1750,7 @@ class Reduction(Loops):
             outer_reduction_splits = inner_reduction_splits
 
         # easy cases
-        if numel_hint == 1:
+        if numel_hint == 1 and not invariant_rows:
             split = inner_reduction_splits(reduction_numel_hint, numel_hint)
             if split == 1:
                 # No need to split.
@@ -1773,9 +1782,8 @@ class Reduction(Loops):
                         # use reduction_sizes of this node or its dependent nodes directly.
                         return ReductionHint.INNER, -1
             return ReductionHint.INNER, split
-        if (
-            reduction_numel_hint <= min_elements_per_thread
-            or numel_hint >= num_sm * 2 * 32
+        if reduction_numel_hint <= min_elements_per_thread or (
+            numel_hint >= num_sm * 2 * 32 and not invariant_rows
         ):
             return ReductionHint.DEFAULT, 1
 
