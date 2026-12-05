@@ -190,6 +190,11 @@ def use_native_matmul(mat1, mat2):
     if any(map(has_free_unbacked_symbols, [m, k, n])):
         return False
 
+    # Native matmul keeps M == 1 on the extern kernel and sends larger M to
+    # tl.dot, so under batch_invariant a batch of 1 would reduce differently.
+    if config.batch_invariant:
+        return False
+
     return V.choices.use_native_matmul(mat1, mat2)
 
 
@@ -204,14 +209,16 @@ def _use_small_mm_pointwise(
     pointwise kernel launch overhead negates the benefit.  K,N < 5
     avoids shapes where Triton codegen quality is unstable (K=5 regresses
     at large M due to reduction-dimension alignment).  Disabled under
-    max_autotune to preserve template selection.
+    max_autotune to preserve template selection, and under batch_invariant
+    because the M >= 64 cutoff would make batches of 64 and more reduce in a
+    different order than smaller batches.
     See https://github.com/pytorch/pytorch/issues/186348
 
     ``statically_known_true`` lets callers that run before the inductor
     ``GraphLowering`` is active (e.g. the pad_mm joint-graph pass, where
     ``V.graph`` is unavailable) supply their own predicate.
     """
-    if config.max_autotune or config.max_autotune_gemm:
+    if config.max_autotune or config.max_autotune_gemm or config.batch_invariant:
         return False
     if device_type in ("cpu", "mps"):
         return False

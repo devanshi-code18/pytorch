@@ -217,6 +217,51 @@ class DeterministicTest(TestCase):
             size //= 2
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True, coordinate_descent_tuning=True)
+    @parametrize("native_matmul", [False, True])
+    def test_m1_matmul_batch_invariance(self, native_matmul):
+        # coordinate_descent_tuning rewrites an M == 1 mm into mul + sum, and
+        # native matmul lowers M > 1 (but not M == 1) to tl.dot; both sum K in a
+        # different order than the matmul kernel. Under batch_invariant every M
+        # must reach the matmul kernel, so each result equals eager torch.mm.
+        torch.manual_seed(0)
+        x = torch.randn(8, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.randn(4096, 256, device=GPU_TYPE, dtype=torch.bfloat16)
+        for m in (1, 8):
+            torch._dynamo.reset()
+            with inductor_config.patch({"triton.native_matmul": native_matmul}):
+                out = torch.compile(lambda a, b: a @ b)(x[:m], w)
+            self.assertTrue(torch.equal(out, torch.mm(x[:m], w)), f"m={m}")
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
+    @inductor_config.patch(
+        {
+            "batch_invariant": True,
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "autotune_fallback_to_aten": False,
+            "triton.decompose_k_min_output_tile_size": 0,
+        }
+    )
+    def test_no_decompose_k_under_batch_invariant(self):
+        # decompose_k splits K only when K >= threshold * M, so a small batch
+        # would sum K in a different order than a large one.
+        from torch._inductor.utils import (
+            get_k_splits,
+            run_and_get_code,
+            use_decompose_k_choice,
+        )
+
+        get_k_splits.cache_clear()
+        use_decompose_k_choice.cache_clear()
+        a = torch.randn(32, 32768, dtype=torch.float16, device=GPU_TYPE)
+        b = torch.randn(32768, 32, dtype=torch.float16, device=GPU_TYPE)
+        out, codes = run_and_get_code(torch.compile(lambda a, b: a @ b), a, b)
+        self.assertFalse(any("benchmark_decompose_k_mm" in c for c in codes))
+        self.assertEqual(out, a @ b, atol=1e-1, rtol=1e-2)
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     def test_cumsum_deterministic(self):
         from torch._inductor.utils import run_and_get_code
 

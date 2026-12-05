@@ -599,6 +599,11 @@ def bmm(
     ):
         return (self * batch2).contiguous()
 
+    # The rewrites below fire only when M or N is 1, so under batch_invariant a
+    # batch of 1 would reduce in a different order than a larger batch.
+    if config.batch_invariant:
+        return NotImplemented
+
     # TODO: Re-enable for mps once our reductions are performant enough
     # (https://github.com/pytorch/pytorch/issues/150121)
     if config.coordinate_descent_tuning and self.device.type not in ["cpu", "mps"]:
@@ -638,6 +643,8 @@ def addmm(
     # The rewrites below compute in the input dtype, so leave aten.addmm.dtype
     # to the tuned_addmm lowering.
     if out_dtype is not None:
+        return NotImplemented
+    if config.batch_invariant:
         return NotImplemented
 
     def add_input(out: torch.Tensor) -> torch.Tensor:
@@ -687,6 +694,9 @@ def mm(
     input2: torch.Tensor,
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
+    if config.batch_invariant:
+        return NotImplemented
+
     # Our matrix vector multiplies only achieve peak bandwidth with coordinate descent tuning.
     # todo: Look into why and fix it (hopefully)
 

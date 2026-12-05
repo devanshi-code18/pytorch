@@ -250,8 +250,11 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
         # be code-cache reused across different concrete K values.
         return not sizevars.statically_known_gt(dim, threshold)
 
+    # Both size-1 rewrites below key on M (or its hint), so under batch_invariant
+    # a batch of 1 would reduce in a different order than a larger batch.
     if (
         not use_bf16x9
+        and not inductor_config.batch_invariant
         and out_dtype is None
         and device_type in ("cuda", "xpu")
         and device_type == mat2.get_device().type
@@ -269,7 +272,9 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
 
     if all(x.get_device().type == "cpu" for x in [mat1, mat2]):
         # decompose to small ops when memory bound
-        if mat1.get_size()[1] == 1 or mat2.get_size()[2] == 1:
+        if not inductor_config.batch_invariant and (
+            mat1.get_size()[1] == 1 or mat2.get_size()[2] == 1
+        ):
             mat1 = L.unsqueeze(mat1, -1)
             mat2 = L.unsqueeze(mat2, 1)
             # L.sum_ promotes integers to int64 (mirroring torch.sum), but

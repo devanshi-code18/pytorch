@@ -265,6 +265,78 @@ class TestDecomp(NNTestCase):
         torch.compile(fn)(a, b)
         self.assertEqual(counters["inductor"]["decompose_mm_pointwise"], 0)
 
+    @parametrize("op", ["mm", "addmm", "bmm"])
+    @config.patch(coordinate_descent_tuning=True)
+    def test_batch_invariant_skips_size_one_decomps(self, device, op):
+        def t(*shape):
+            return torch.randn(shape, device=device)
+
+        # Shapes each decomposition rewrites by default on this device.
+        if op == "mm":
+            fn, args = mm, (t(1, 16), t(16, 1))
+        elif op == "bmm":
+            fn, args = decomp_bmm, (t(2, 1, 16), t(2, 16, 1))
+        elif device == "cpu":
+            fn, args = decomp_addmm, (t(1, 1), t(1, 16), t(16, 1))
+        else:
+            fn, args = decomp_addmm, (t(8, 4), t(8, 1), t(1, 4))
+        self.assertIsNot(fn(*args), NotImplemented)
+        with config.patch(batch_invariant=True):
+            self.assertIs(fn(*args), NotImplemented)
+
+    @parametrize(
+        "op,shapes",
+        [
+            ("mm", [(1, 16), (16, 1)]),
+            ("mm", [(1, 16), (16, 8)]),
+            ("bmm", [(2, 1, 16), (2, 16, 1)]),
+            ("bmm", [(2, 1, 16), (2, 16, 8)]),
+        ],
+    )
+    @parametrize("coordinate_descent_tuning", [False, True])
+    @config.patch(batch_invariant=True)
+    def test_batch_invariant_m1_matmul_stays_matmul(
+        self, device, op, shapes, coordinate_descent_tuning
+    ):
+        from torch._inductor.utils import run_and_get_code
+
+        fn = torch_mm if op == "mm" else torch_bmm
+        args = [torch.randn(s, device=device) for s in shapes]
+        torch._dynamo.reset()
+        with (
+            fresh_cache(),
+            config.patch(coordinate_descent_tuning=coordinate_descent_tuning),
+        ):
+            out, codes = run_and_get_code(torch.compile(fn), *args)
+        self.assertIn(f"extern_kernels.{op}(", "\n".join(codes))
+        self.assertEqual(out, fn(*args), atol=0, rtol=0)
+
+    @onlyCPU
+    def test_batch_invariant_disables_size_based_mm_rewrites(self, device):
+        from torch._inductor.fx_passes.decompose_mem_bound_mm import (
+            should_decompose_bmm,
+            should_decompose_mm,
+        )
+        from torch._inductor.kernel.mm_common import _use_small_mm_pointwise
+
+        graph = torch.fx.Graph()
+        mats = []
+        for i, shape in enumerate([(1, 64), (64, 16), (1, 2, 2), (1, 2, 2)]):
+            mats.append(graph.placeholder(f"mat{i}"))
+            mats[-1].meta["val"] = torch.randn(shape)
+
+        def rewrites():
+            return [
+                _use_small_mm_pointwise(256, 3, 4, "cuda", statically_known_true=bool),
+                should_decompose_mm(mats[0], mats[1]),
+                should_decompose_bmm(mats[2], mats[3]),
+            ]
+
+        with config.patch(post_grad_fusion_options={"decompose_mm_pass": {}}):
+            self.assertEqual(rewrites(), [True, True, True])
+            with config.patch(batch_invariant=True):
+                self.assertEqual(rewrites(), [False, False, False])
+
     @unittest.skipIf(not HAS_GPU, "GPU tests require triton")
     @parametrize(
         "dtype",

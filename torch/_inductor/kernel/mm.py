@@ -695,7 +695,10 @@ def tuned_mm(mat1, mat2, out_dtype=None, *, layout=None):
         and is_nonzero
         and use_triton_template(layout, check_max_autotune=True)
     ):
-        if use_decompose_k_choice(m, n, k):
+        # decompose_k applies only when K >= threshold * M, so under
+        # batch_invariant a small batch would split K and a large one would not.
+        use_decompose_k = not inductor_config.batch_invariant
+        if use_decompose_k and use_decompose_k_choice(m, n, k):
             templates_to_use.append(decompose_k_subgraph_template)
         # CUDA drops Triton mm from the default search once decompose_k applies
         # at twice the usual threshold. The exhaustive search still includes it.
@@ -703,6 +706,7 @@ def tuned_mm(mat1, mat2, out_dtype=None, *, layout=None):
         keep_triton_mm = (
             torch.version.hip is not None
             or inductor_config.max_autotune_gemm_search_space == "EXHAUSTIVE"
+            or not use_decompose_k
             or not use_decompose_k_choice(m, n, k, threshold_multiple=2)
         )
         if keep_triton_mm:

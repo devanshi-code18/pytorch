@@ -60,6 +60,9 @@ def realize_inputs(inputs: list[torch.fx.Node]):
 
 
 def should_decompose_bmm(mat1, mat2) -> bool:
+    # The size thresholds below would make the result depend on the batch size.
+    if config.batch_invariant:
+        return False
     if is_node_meta_valid(mat1) and is_node_meta_valid(mat2):
         mat1 = mat1.meta["val"]
         mat2 = mat2.meta["val"]
@@ -139,6 +142,8 @@ def should_decompose_mm(mat1, mat2) -> bool:
         - Designed for use in graph optimization or fusion passes where decomposing large or dynamic
           matrix multiplications can improve performance or memory usage.
     """
+    if config.batch_invariant:
+        return False
     if is_node_meta_valid(mat1) and is_node_meta_valid(mat2):
         mat1 = mat1.meta["val"]
         mat2 = mat2.meta["val"]
