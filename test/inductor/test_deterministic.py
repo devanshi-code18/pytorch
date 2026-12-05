@@ -219,11 +219,13 @@ class DeterministicTest(TestCase):
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     @inductor_config.patch(batch_invariant=True, coordinate_descent_tuning=True)
     @parametrize("native_matmul", [False, True])
-    def test_m1_matmul_batch_invariance(self, native_matmul):
+    def test_m1_matmul_matches_eager(self, native_matmul):
         # coordinate_descent_tuning rewrites an M == 1 mm into mul + sum, and
         # native matmul lowers M > 1 (but not M == 1) to tl.dot; both sum K in a
         # different order than the matmul kernel. Under batch_invariant every M
         # must reach the matmul kernel, so each result equals eager torch.mm.
+        # Rows match across M only if that kernel is batch invariant, which
+        # cuBLAS does not guarantee.
         torch.manual_seed(0)
         x = torch.randn(8, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
         w = torch.randn(4096, 256, device=GPU_TYPE, dtype=torch.bfloat16)
