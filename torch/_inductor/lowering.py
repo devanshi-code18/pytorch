@@ -8041,7 +8041,12 @@ def use_two_step_variance(x, axis, keepdim, input_dtype):
         return False
 
     reduction_numel = int(reduction_numel)
-    if reduction_numel > threshold or sympy_product(ranges) == 1:
+    # Under batch_invariant a batch of 1 must pick the same algorithm as larger
+    # batches; Reduction.num_splits does not split rows with output dims there.
+    single_output = sympy_product(ranges) == 1 and not (
+        config.batch_invariant and len(ranges) > 0
+    )
+    if reduction_numel > threshold or single_output:
         return False
 
     if min_numel and config.unroll_reductions_threshold < reduction_numel < min_numel:

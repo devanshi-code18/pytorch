@@ -247,6 +247,23 @@ class DeterministicTest(TestCase):
             size //= 2
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True)
+    def test_var_mean_batch_one_same_algorithm(self):
+        # bf16 var_mean over 1024-32768 elements lowers to a two-step sum, except
+        # that a single row used to take Welford.
+        from torch._inductor.utils import run_and_get_code
+
+        x = torch.randn(8, 8192, device=GPU_TYPE, dtype=torch.bfloat16)
+        uses_welford = []
+        for rows in (8, 1):
+            torch._dynamo.reset()
+            fn = torch.compile(lambda x: torch.var_mean(x, -1))
+            out, (code,) = run_and_get_code(fn, x[:rows])
+            self.assertEqual(out, torch.var_mean(x[:rows], -1))
+            uses_welford.append("welford" in code)
+        self.assertEqual(uses_welford[0], uses_welford[1])
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     def test_cumsum_deterministic(self):
         from torch._inductor.utils import run_and_get_code
 
