@@ -5369,6 +5369,10 @@ for dtype in (torch.int32, torch.int64):
                     else:
                         self.assertEqual(actual, expected)
                     code_str = "\n".join(code)
+                    if config.batch_invariant:
+                        # batch_invariant keeps size-1 bmm on the matmul kernel
+                        self.assertIn(bmm_codegen_call, code_str)
+                        continue
                     self.assertNotIn(bmm_codegen_call, code_str)
                     self.assertNotIn(bmm_fallback_call, code_str)
 
@@ -5398,7 +5402,10 @@ for dtype in (torch.int32, torch.int64):
                 code_str = "\n".join(code)
                 # In dynamic-shape clones K is symbolic, so only the static
                 # test can require K=33 to use the normal bmm path.
-                expect_extern_bmm = k == 33 and dynamo_config.assume_static_by_default
+                # batch_invariant keeps size-1 bmm on the matmul kernel.
+                expect_extern_bmm = config.batch_invariant or (
+                    k == 33 and dynamo_config.assume_static_by_default
+                )
                 if expect_extern_bmm:
                     self.assertIn(bmm_codegen_call, code_str)
                 else:
@@ -5430,6 +5437,10 @@ for dtype in (torch.int32, torch.int64):
         actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), a, b)
         self.assertEqual(actual, expected)
         code_str = "\n".join(code)
+        if config.batch_invariant:
+            # batch_invariant keeps size-1 bmm on the matmul kernel
+            self.assertIn(bmm_codegen_call, code_str)
+            return
         self.assertNotIn(bmm_codegen_call, code_str)
         self.assertNotIn(bmm_fallback_call, code_str)
 
@@ -5477,7 +5488,9 @@ for dtype in (torch.int32, torch.int64):
         self.assertEqual(actual.dtype, expected.dtype)
         self.assertEqual(actual, expected)
         # The decomposition must actually fire: no extern bmm in the output.
-        self.assertNotIn("extern_kernels.bmm", "\n".join(code))
+        # batch_invariant turns it off.
+        if not config.batch_invariant:
+            self.assertNotIn("extern_kernels.bmm", "\n".join(code))
 
         # N == 1: the other half of the branch condition.
         a2 = torch.ones(1, 2, 2, device=self.device, dtype=dtype)
@@ -21907,6 +21920,8 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             (native_matmul_row_sum, (a, b), "def triton_per_fused_add_mm_sum", native),
         ]:
             with self.subTest(middle.__name__), config.patch(patches):
+                if middle is native_matmul_row_sum and config.batch_invariant:
+                    self.skipTest("batch_invariant turns native matmul off")
                 code = _pdl_last_kernel_code(self, middle, *args)
                 FileCheck().check(kernel).check("def triton_").check("tl.load").check(
                     "gdc_wait"
