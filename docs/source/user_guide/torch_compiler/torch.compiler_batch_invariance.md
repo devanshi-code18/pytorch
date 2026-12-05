@@ -87,6 +87,20 @@ Not batch invariant yet:
   multiply and a sum depending on M;
 - the number of KV splits in FlexAttention decoding;
 - split scans such as long `cumsum`;
+- `var`, `var_mean` and `std` of bf16 or fp16 rows of 1024 to 32768
+  elements, which can use another algorithm for a batch of 1;
+- inputs whose batch dim is the innermost one (column-major), whose rows
+  can come out differently at small batch sizes (a row is contiguous in a
+  batch of 1 but strided in larger batches);
+- a dynamic batch dim at batch size 1, which is compiled as a static size 1
+  and can load memory in another vector width;
+- combo kernels (`combo_kernels=True`), which group kernels and pick their
+  shared config by size or by timing;
+- values computed from more than four inputs and broadcast over the batch,
+  which are stored to memory at some batch sizes (rounding bf16 and fp16
+  values) and recomputed in fp32 at others;
+- backward passes that fuse a row reduction with a column reduction (for
+  example RMSNorm's backward), which happens only from 4096 rows;
 - fused multiply-adds, which the Triton compiler may contract differently for
   different kernel configs;
 - kernels from the C++ CPU backend, whose code generation does not read the
