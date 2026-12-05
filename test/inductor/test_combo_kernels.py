@@ -193,6 +193,18 @@ _LOOP_CARRIED = "Loop-carried variable acc has initial type fp32 but is re-assig
 _OUT_OF_RESOURCES = "out of resource: shared memory"
 
 
+@instantiate_parametrized_tests
+class ComboKernelDeterministicTests(TestCase):
+    # Benchmarked grouping depends on timing, and its benchmark is unvetted.
+    @parametrize("mode", ["deterministic", "batch_invariant"])
+    def test_deterministic_mode_does_not_benchmark(self, mode):
+        scheduler = _RecordingScheduler()
+        nodes = [_StubComboNode(), _StubComboNode()]
+        with torch._inductor.config.patch({"benchmark_combo_kernel": True, mode: True}):
+            self.assertTrue(Scheduler.speedup_by_combo_kernel(scheduler, nodes))
+        self.assertEqual(scheduler.calls, [])
+
+
 @unittest.skipUnless(HAS_TRITON, "needs triton for CompilationError")
 @instantiate_parametrized_tests
 class ComboKernelBenchmarkCompileErrorTests(TestCase):

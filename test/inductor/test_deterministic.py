@@ -11,6 +11,7 @@ import unittest.mock
 import torch
 import torch._inductor.config as inductor_config
 from torch._dynamo.utils import counters
+from torch._inductor.runtime.benchmarking import may_ban_benchmarking
 from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import fresh_cache
@@ -77,9 +78,9 @@ class DeterministicTest(TestCase):
         self.assertFalse(torch.are_deterministic_algorithms_enabled())
         self.assertFalse(inductor_config.deterministic)
 
-    @parametrize("deterministic", [False, True])
-    def test_mm_padding(self, deterministic):
-        with inductor_config.patch(deterministic=deterministic):
+    @parametrize("mode", [None, "deterministic", "batch_invariant"])
+    def test_mm_padding(self, mode):
+        with inductor_config.patch({mode: True} if mode else {}):
 
             @torch.compile()
             def foo(x, y):
@@ -89,16 +90,16 @@ class DeterministicTest(TestCase):
             out = foo(*inps)
             self.assertEqual(out, inps[0] @ inps[1])
 
-            if deterministic:
+            if mode:
                 self.assertTrue(counters["inductor"]["pad_mm_bench"] == 0)
             else:
                 self.assertTrue(counters["inductor"]["pad_mm_bench"] > 0)
 
-    @parametrize("deterministic", [False, True])
+    @parametrize("mode", [None, "deterministic", "batch_invariant"])
     @inductor_config.patch(max_autotune=True)
     @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
-    def test_max_autotune(self, deterministic):
-        with inductor_config.patch(deterministic=deterministic):
+    def test_max_autotune(self, mode):
+        with inductor_config.patch({mode: True} if mode else {}):
 
             @torch.compile()
             def foo(x, y):
@@ -108,10 +109,37 @@ class DeterministicTest(TestCase):
             out = foo(*inps)
             self.assertEqual(out, inps[0] @ inps[1])
 
-            if deterministic:
+            if mode:
                 self.assertTrue(counters["inductor"]["select_algorithm_autotune"] == 0)
             else:
                 self.assertTrue(counters["inductor"]["select_algorithm_autotune"] > 0)
+
+    @inductor_config.patch(batch_invariant=True)
+    def test_batch_invariant_implies_deterministic_mode(self):
+        self.assertTrue(inductor_config.deterministic_mode_enabled())
+        with self.assertRaisesRegex(RuntimeError, "deterministic mode"):
+            may_ban_benchmarking()
+        # Learned heuristics and benchmarked combo grouping decide per shape.
+        self.assertFalse(inductor_config.use_autoheuristic("pad_mm"))
+        with inductor_config.patch(benchmark_combo_kernel=True):
+            self.assertFalse(inductor_config.benchmark_combo_kernel_enabled())
+
+    # A frozen linear gets the cpp GEMM template as a second choice on CPU.
+    @parametrize("mode", ["deterministic", "batch_invariant"])
+    @inductor_config.patch(max_autotune=True, freezing=True)
+    def test_max_autotune_cpu(self, mode):
+        m, x = torch.nn.Linear(256, 128).eval(), torch.randn(64, 256)
+
+        def autotune_count(patches):
+            counters.clear()
+            torch._dynamo.reset()
+            with inductor_config.patch(patches), torch.no_grad(), fresh_cache():
+                self.assertEqual(torch.compile(m)(x), m(x))
+            return counters["inductor"]["select_algorithm_autotune"]
+
+        if autotune_count({}) == 0:
+            self.skipTest("no GEMM template choices on this CPU")
+        self.assertEqual(autotune_count({mode: True}), 0)
 
     def test_pointwise_coordesc_tuning(self):
         @torch.compile(mode="max-autotune")

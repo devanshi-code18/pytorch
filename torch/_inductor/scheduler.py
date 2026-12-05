@@ -5615,7 +5615,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
 
         # Synthetic benchmark inputs cannot preserve indirect-index constraints and may
         # produce out-of-bounds indices. Keep these nodes out of benchmarked combos.
-        if config.benchmark_combo_kernel or (
+        if config.benchmark_combo_kernel_enabled() or (
             config.combo_kernels_autotune > 0
             and config.combo_kernel_per_subkernel_blocks
             and config.combo_kernel_compile_time_autotune
@@ -9677,7 +9677,7 @@ class Scheduler:
             raise AssertionError("memory context does not match baseline schedule")
         finalized_nodes: list[BaseSchedulerNode] = []
         speedup_cache: dict[tuple[BaseSchedulerNode, ...], bool] | None = (
-            {} if config.benchmark_combo_kernel else None
+            {} if config.benchmark_combo_kernel_enabled() else None
         )
         stack = [(region_start, region_end)]
         while stack:
@@ -13863,7 +13863,7 @@ class Scheduler:
                 "All nodes in a combo kernel group must be on the same device"
             )
 
-        if not config.benchmark_combo_kernel:
+        if not config.benchmark_combo_kernel_enabled():
             return True
         if device is None:
             raise AssertionError("expected device to be set")

@@ -1034,7 +1034,11 @@ def use_autoheuristic(name: str) -> bool:
     if hasattr(autoheuristic_use, name):
         attr = getattr(autoheuristic_use, name)
         if attr is None:
-            return torch._inductor.config.deterministic_mode_enabled()
+            # Learned heuristics decide per shape, so not under batch_invariant.
+            return (
+                torch._inductor.config.deterministic_mode_enabled()
+                and not torch._inductor.config.batch_invariant
+            )
         return attr
     else:
         # For test compatibility with non-standard ops (e.g. "test", "foo" used in tests)
@@ -1324,16 +1328,22 @@ deterministic = os.getenv("TORCHINDUCTOR_DETERMINISTIC") == "1"
 
 
 def deterministic_mode_enabled() -> bool:
-    """Whether ``deterministic`` is set or deterministic algorithms are enabled
-    for the current OS thread.
+    """Whether ``deterministic`` or ``batch_invariant`` is set, or deterministic
+    algorithms are enabled for the current OS thread.
+
+    ``batch_invariant`` counts because compile-time benchmarking picks kernels by
+    timing, per shape: two batch sizes, or two compiles of one, can get kernels
+    with different reduction orders.
     """
     return (
         torch._inductor.config.deterministic
+        or torch._inductor.config.batch_invariant
         or torch.are_deterministic_algorithms_enabled()
     )
 
 
-# Batch-invariant mode: stable per-sample compiled kernel across batch sizes. Implies deterministic.
+# Batch-invariant mode: stable per-sample compiled kernel across batch sizes.
+# Implies deterministic mode (see deterministic_mode_enabled).
 batch_invariant = os.getenv("TORCHINDUCTOR_BATCH_INVARIANT") == "1"
 
 # "strict_pointwise" requests eager-compatible pointwise math, and
@@ -1392,6 +1402,18 @@ compute_all_bounds = False
 combo_kernels = False
 # benchmark combo kernels and only allow ones with perf gains
 benchmark_combo_kernel = False
+
+
+def benchmark_combo_kernel_enabled() -> bool:
+    """``benchmark_combo_kernel``, except in deterministic mode, which groups
+    combo kernels as if it were False: benchmarked grouping depends on timing.
+    """
+    return (
+        torch._inductor.config.benchmark_combo_kernel
+        and not torch._inductor.config.deterministic_mode_enabled()
+    )
+
+
 # combo_kernel autotuning options: 0 - disable, 1 - enable except for foreach,
 # 2 - enable for all
 combo_kernels_autotune = 1

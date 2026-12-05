@@ -8160,8 +8160,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             "min_split_scan_rblock": config.triton.min_split_scan_rblock,
             "spill_threshold": config.triton.spill_threshold,
             "store_cubin": config.triton.store_cubin,
-            "deterministic": config.deterministic_mode_enabled()
-            or config.batch_invariant,
+            "deterministic": config.deterministic_mode_enabled(),
             "batch_invariant": config.batch_invariant,
             "force_filter_reduction_configs": config.test_configs.force_filter_reduction_configs,
             "mix_order_reduction_allow_multi_stages": config.triton.mix_order_reduction_allow_multi_stages,
@@ -9792,7 +9791,6 @@ class TritonScheduling(SIMDScheduling):
                 or not config.assume_aligned_inputs
             )
             or config.deterministic_mode_enabled()
-            or config.batch_invariant
             or config.triton.multi_kernel > 1
             or config.cpp_wrapper
             or config.fx_wrapper

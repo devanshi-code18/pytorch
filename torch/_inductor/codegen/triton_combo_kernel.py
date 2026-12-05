@@ -187,7 +187,7 @@ def _default_custom_combo_kernel_horizontal_partition(
             if _size_hint(node_info_map[n].numel) * _size_hint(node_info_map[n].rnumel)
             > LARGE_NUMELS
             and (
-                not config.benchmark_combo_kernel
+                not config.benchmark_combo_kernel_enabled()
                 or _size_hint(node_info_map[n].rnumel) > 2048
             )
         ]
@@ -241,7 +241,8 @@ def _default_custom_combo_kernel_horizontal_partition(
 
         reduction_partitions = [short_reduction, long_reduction]
         if not (
-            config.benchmark_combo_kernel or config.combo_kernel_per_subkernel_blocks
+            config.benchmark_combo_kernel_enabled()
+            or config.combo_kernel_per_subkernel_blocks
         ):
             # Without benchmarking or per-subkernel blocks, sub-kernels share XBLOCK and
             # num_warps, and persistent and looped reductions may want very different ones.
@@ -1714,7 +1715,7 @@ class ComboKernel(Kernel):
         code = IndentedBuffer()
 
         code.splice(self.triton_kernel_cls.gen_common_triton_imports())
-        if config.benchmark_combo_kernel:
+        if config.benchmark_combo_kernel_enabled():
             code.splice(self.imports_for_benchmark_kernel())
 
         seen_helpers: OrderedSet[str] = OrderedSet()
@@ -1812,7 +1813,7 @@ class ComboKernel(Kernel):
             if config.triton.proton_profiling:
                 code.writeline(f'pl.exit_scope("{kernel_name}")')
 
-        if config.benchmark_combo_kernel:
+        if config.benchmark_combo_kernel_enabled():
             code.splice(self.codegen_kernel_benchmark(num_gb=self._kernel_num_gb))
 
         return code.getvalue()
