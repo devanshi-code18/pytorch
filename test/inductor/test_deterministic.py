@@ -264,6 +264,36 @@ class DeterministicTest(TestCase):
         self.assertEqual(uses_welford[0], uses_welford[1])
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True)
+    @parametrize("op", ["index_add", "index_put", "argmax", "amax", "softmax"])
+    def test_single_row_reduction(self, op):
+        # batch_invariant picks reduction configs for a pinned row count, so the
+        # kernel for a single row can run XBLOCK > 1 lanes on it. The extra
+        # lanes must not store, and a fused atomic add must run once.
+        from torch._inductor.utils import run_and_get_code
+
+        def fn(x, idx):
+            out = torch.zeros(8, device=x.device)
+            if op == "index_add":
+                return out.index_add(0, idx, x.sum(-1))
+            if op == "index_put":
+                return out.index_put((idx,), x.sum(-1), accumulate=True)
+            if op == "softmax":
+                return x.softmax(-1)
+            return getattr(x, op)()
+
+        x = torch.randn(1, 512, device=GPU_TYPE)
+        idx = torch.tensor([3], device=GPU_TYPE)
+        out, (code,) = run_and_get_code(torch.compile(fn), x, idx)
+        self.assertEqual(out, fn(x, idx))
+        # XBLOCK is picked at run time, so also check the masks: atomic adds and
+        # stores at a constant index used to have none.
+        self.assertIn("xindex < xnumel", code)
+        for line in code.splitlines():
+            if "tl.atomic_add(" in line or ("tl.store(" in line and "[1, 1]" in line):
+                self.assertIn("xmask", line)
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     def test_cumsum_deterministic(self):
         from torch._inductor.utils import run_and_get_code
 

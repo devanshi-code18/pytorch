@@ -4695,7 +4695,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 expand_shape = tuple([1] * len(self.dense_size_list()))
 
             index_str = f"tl.full({expand_str}, {index_str}, tl.int32)"
-            if self.fixed_config or self.is_combo_kernel or mask_constant_index:
+            if (
+                self.fixed_config
+                or self.is_combo_kernel
+                or mask_constant_index
+                or any(map(self._batch_invariant_single_row, self.range_trees))
+            ):
                 mask_vars = OrderedSet(
                     tree.mask_name()
                     for tree in self.range_trees
@@ -5822,6 +5827,15 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if is_inplace and is_broadcasted:
             self.stores.writeline(DeferredLine(name, "tl.debug_barrier()"))
 
+        # An integer index gives a pointer of shape [1, ...]: broadcast it to the
+        # value's shape, and to the x mask's in single-row kernels, which can be
+        # wider than the value.
+        store_shape = value.shape
+        single_row = any(map(self._batch_invariant_single_row, self.range_trees))
+        if single_row and is_sympy_integer_like(index):
+            store_shape = self._broadcast_shape_with_masks(
+                store_shape, OrderedSet[str | TritonCSEVariable](indexing.mask_vars)
+            )
         if isinstance(indexing, (BlockPtrOptions, TensorDescriptorOptions)):
             block_descriptor, other = self.codegen_block_ptr(name, var, indexing)
             # block_ptr / tma descriptor stores don't do implicit casting
@@ -5841,10 +5855,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 if self.is_combo_kernel:
                     # In combo kernels, broadcast pointer to match mask shape
                     indexing_str += f".broadcast_to({self.dense_size_str()})"
-                elif value.shape is not None and not all(
-                    str(x) == "1" for x in value.shape
+                elif store_shape is not None and not all(
+                    str(x) == "1" for x in store_shape
                 ):
-                    value_shape = ", ".join(map(str, value.shape))
+                    value_shape = ", ".join(map(str, store_shape))
                     indexing_str += f".broadcast_to({value_shape})"
             self._reject_if_template_host_tma(var)
             self._host_tma_non_materializable.add(var)
@@ -5855,10 +5869,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             indexing_str = indexing.index_str
             if (
                 is_sympy_integer_like(index)
-                and value.shape is not None
-                and not all(str(x) == "1" for x in value.shape)
+                and store_shape is not None
+                and not all(str(x) == "1" for x in store_shape)
             ):
-                value_shape = ", ".join(map(str, value.shape))
+                value_shape = ", ".join(map(str, store_shape))
                 indexing_str += f".broadcast_to({value_shape})"
             # PyTorch bool accumulation has OR semantics.
             atomic_op = "atomic_or" if dtype == torch.bool else "atomic_add"
@@ -8956,6 +8970,18 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return self.fixed_config[block]
         return get_max_block(prefix, TRITON_MAX_BLOCK)
 
+    def _batch_invariant_single_row(self, tree: IterationRangesRoot) -> bool:
+        # Under batch_invariant, reduction configs are picked for a pinned row
+        # count, so XBLOCK can exceed a single row. The extra lanes compute
+        # masked values, so every store and atomic add, including those at a
+        # constant index, must carry the x mask.
+        return (
+            config.batch_invariant
+            and tree.prefix == "x"
+            and self.features.is_reduction()
+            and V.graph.sizevars.statically_known_equals(tree.numel, 1)
+        )
+
     def _has_constant_mask(self, tree: IterationRangesRoot) -> bool:
         if not tree.supports_constant_mask():
             return False
@@ -8977,6 +9003,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 V.graph.sizevars.statically_known_equals(tree.numel, 1)
                 and not (tree.is_reduction and self.persistent_reduction)
                 and not (self.mix_order_reduction and tree.prefix == "x")
+                and not self._batch_invariant_single_row(tree)
             ):
                 return True
 
