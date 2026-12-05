@@ -60,11 +60,6 @@ SPLIT = Gap(
     "a long row is split into two kernels only when there are fewer than "
     "2 * num_SMs rows (Reduction.num_splits)",
 )
-HINT = Gap(
-    "PR1 (fixes #206923)",
-    "64 * num_SMs or more rows get ReductionHint.DEFAULT, which lowers the "
-    "persistent-reduction cutoff from 1024 to 64 elements",
-)
 OUTER = Gap(
     "PR1 (fixes #206923)",
     "an outer reduction is split unless it has 64 * num_SMs or more outputs",
@@ -144,6 +139,10 @@ def _known_gap(select):
         return wrapper
 
     return decorator
+
+
+def _major(device):
+    return DeviceProperties.create(torch.device(device)).major
 
 
 def _modes(fn):
@@ -290,20 +289,29 @@ class CudaBatchInvariantTest(BatchInvariantTestBase):
     # Reduction.num_splits / reduction_split_factor: a row longer than the
     # no-split threshold (8192 before sm100, at most 40960 from sm100) is split
     # only when there are fewer than 2 * num_SMs rows. 2 * num_SMs rows of
-    # 2**16 run unsplit; 1 and 3 rows split 8 ways.
+    # 2**16 run unsplit; 1 and 3 rows split 8 ways. In mark_dynamic mode only
+    # batch 1 splits: row 0 differs on H100 (sm90, R0_BLOCK=2048), whereas on
+    # B200 (sm100, R0_BLOCK=1024) row 0 matches the unsplit sum (in static mode
+    # too, only 2 of 3 rows differ); other GPUs are unverified.
     @_modes
-    @_known_gap(lambda device, **_: SPLIT)
+    @_known_gap(
+        lambda device, mode: None
+        if mode == "mark_dynamic" and _major(device) >= 10
+        else SPLIT
+    )
     def test_split_reduction(self, device, mode):
         x = self._rand(2 * self._num_sm(), 2**16)
         self._check(lambda x: x.sum(-1), [x], mode=mode)
 
-    # Reduction.num_splits returns ReductionHint.DEFAULT once there are
-    # 64 * num_SMs rows, and should_use_persistent_reduction then allows only
-    # rows of up to 64 elements: 768-wide rows run as a looped reduction there
-    # and as a persistent one (num_warps=1) at 1 and 3 rows.
+    # Reduction.num_splits returns ReductionHint.DEFAULT at 64 * num_SMs rows
+    # (which lowers the persistent cutoff from 1024 to 64), but for contiguous
+    # inner reductions SIMDKernelFeatures.reduction_hint upgrades DEFAULT back
+    # to INNER when all reduction deps are contiguous (and
+    # tiling_scores_suggest_inner_reduction would also return True as fallback),
+    # so 768-wide rows keep the same config at every batch size on main
+    # (verified on H100 and B200).
     @parametrize("op", ["sum", "softmax", "layer_norm", "rms_norm"])
     @_modes
-    @_known_gap(lambda device, **_: HINT)
     def test_reduction_hint(self, device, mode, op):
         fn, batched, params = self._row_case(op, 64 * self._num_sm(), 768)
         self._check(fn, batched, params, mode=mode)
@@ -322,11 +330,7 @@ class CudaBatchInvariantTest(BatchInvariantTestBase):
     # is otherwise 2048, so 2048-wide rows take one R0_BLOCK at 1 and 3 rows
     # and two at 1024 rows. From sm100 the cap is 1024 at every size.
     @_modes
-    @_known_gap(
-        lambda device, **_: LOOPED
-        if DeviceProperties.create(torch.device(device)).major < 10
-        else None
-    )
+    @_known_gap(lambda device, **_: LOOPED if _major(device) < 10 else None)
     def test_looped_reduction_many_loads(self, device, mode):
         xs = [self._rand(1024, 2048) for _ in range(10)]
         self._check(lambda *xs: sum(xs).sum(-1), xs, mode=mode)
@@ -436,13 +440,15 @@ class CudaBatchInvariantTest(BatchInvariantTestBase):
     # runs as its own kernel, at 1 and 3 rows they share one combo kernel. Both
     # are unsplit looped reductions with R0_BLOCK at the cap and XBLOCK=1, so
     # the combined config matches each standalone one. The full batch stays
-    # under 64 * num_SMs rows to keep ReductionHint.INNER (HINT).
+    # under 64 * num_SMs rows to avoid ReductionHint.DEFAULT in num_splits.
     @_modes
     @inductor_config.patch(combo_kernels=True)
     def test_combo_kernels(self, device, mode):
         rows = LARGE_NUMELS // 8192 + 1
         if rows >= 64 * self._num_sm():
-            self.skipTest(f"{rows} rows would also cross the HINT threshold")
+            self.skipTest(
+                f"{rows} rows would also cross the 64 * num_SMs num_splits cutoff"
+            )
         x, y = self._rand(rows, 8192), self._rand(rows, 4096)
         self._check(lambda x, y: (x.sum(-1), y.sum(-1)), [x, y], mode=mode)
 
