@@ -252,6 +252,13 @@ However, filling uninitialized memory is detrimental to performance. So if your
 program is valid and does not use uninitialized memory as the input to an
 operation, then this setting can be turned off for better performance.
 
+### Batch size and `torch.compile`
+
+Even with deterministic algorithms, a row's result can change with the number
+of rows in its batch, because kernels pick their reduction order from tensor
+shapes. For code compiled with `torch.compile`, see
+{ref}`torch.compiler_batch_invariance`.
+
 ## DataLoader
 
 DataLoader will reseed workers following the {ref}`data-loading-randomness` algorithm.
