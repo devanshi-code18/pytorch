@@ -146,6 +146,10 @@ def _known_gap(select):
     return decorator
 
 
+def _major(device):
+    return DeviceProperties.create(torch.device(device)).major
+
+
 def _modes(fn):
     return parametrize("mode", MODES)(fn)
 
@@ -291,8 +295,13 @@ class CudaBatchInvariantTest(BatchInvariantTestBase):
     # no-split threshold (8192 before sm100, at most 40960 from sm100) is split
     # only when there are fewer than 2 * num_SMs rows. 2 * num_SMs rows of
     # 2**16 run unsplit; 1 and 3 rows split 8 ways.
+    # On a B200 (sm100) the mark_dynamic case matched; other GPUs unverified.
     @_modes
-    @_known_gap(lambda device, **_: SPLIT)
+    @_known_gap(
+        lambda device, mode: None
+        if mode == "mark_dynamic" and _major(device) >= 10
+        else SPLIT
+    )
     def test_split_reduction(self, device, mode):
         x = self._rand(2 * self._num_sm(), 2**16)
         self._check(lambda x: x.sum(-1), [x], mode=mode)
@@ -301,9 +310,10 @@ class CudaBatchInvariantTest(BatchInvariantTestBase):
     # 64 * num_SMs rows, and should_use_persistent_reduction then allows only
     # rows of up to 64 elements: 768-wide rows run as a looped reduction there
     # and as a persistent one (num_warps=1) at 1 and 3 rows.
+    # On a B200 (sm100) all 12 cases matched; other GPUs unverified.
     @parametrize("op", ["sum", "softmax", "layer_norm", "rms_norm"])
     @_modes
-    @_known_gap(lambda device, **_: HINT)
+    @_known_gap(lambda device, **_: HINT if _major(device) < 10 else None)
     def test_reduction_hint(self, device, mode, op):
         fn, batched, params = self._row_case(op, 64 * self._num_sm(), 768)
         self._check(fn, batched, params, mode=mode)
@@ -322,11 +332,7 @@ class CudaBatchInvariantTest(BatchInvariantTestBase):
     # is otherwise 2048, so 2048-wide rows take one R0_BLOCK at 1 and 3 rows
     # and two at 1024 rows. From sm100 the cap is 1024 at every size.
     @_modes
-    @_known_gap(
-        lambda device, **_: LOOPED
-        if DeviceProperties.create(torch.device(device)).major < 10
-        else None
-    )
+    @_known_gap(lambda device, **_: LOOPED if _major(device) < 10 else None)
     def test_looped_reduction_many_loads(self, device, mode):
         xs = [self._rand(1024, 2048) for _ in range(10)]
         self._check(lambda *xs: sum(xs).sum(-1), xs, mode=mode)
