@@ -141,6 +141,29 @@ class DeterministicTest(TestCase):
             self.skipTest("no GEMM template choices on this CPU")
         self.assertEqual(autotune_count({mode: True}), 0)
 
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True, combo_kernels=True)
+    def test_combo_kernel_batch_invariance(self):
+        # Combo kernels group reductions by size: q's norm shares h's config
+        # while q.numel() <= LARGE_NUMELS (T <= 12500) and runs alone above it.
+        def rms(t):
+            tf = t.float()
+            y = tf * torch.rsqrt(tf.pow(2).mean(-1, keepdim=True) + 1e-6)
+            return y.to(t.dtype)
+
+        def fn(q, h):
+            return rms(q), rms(h)
+
+        torch.manual_seed(0)
+        q = torch.randn(16384, 32, 128, device=GPU_TYPE, dtype=torch.bfloat16)
+        h = torch.randn(16384, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        torch._dynamo.reset()
+        out_full = torch.compile(fn)(q, h)
+        torch._dynamo.reset()
+        out = torch.compile(fn)(q[:12288].contiguous(), h[:12288].contiguous())
+        for full, part in zip(out_full, out):
+            self.assertEqual(full[:12288].view(torch.int16), part.view(torch.int16))
+
     def test_pointwise_coordesc_tuning(self):
         @torch.compile(mode="max-autotune")
         def f(x):

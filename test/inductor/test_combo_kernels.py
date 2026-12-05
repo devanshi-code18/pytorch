@@ -204,6 +204,19 @@ class ComboKernelDeterministicTests(TestCase):
             self.assertTrue(Scheduler.speedup_by_combo_kernel(scheduler, nodes))
         self.assertEqual(scheduler.calls, [])
 
+    @parametrize("batch_invariant", [False, True])
+    def test_batch_invariant_skips_combo_kernels(self, batch_invariant):
+        patches = {"combo_kernels": True, "batch_invariant": batch_invariant}
+        with (
+            torch._inductor.config.patch(patches),
+            patch.object(Scheduler, "create_combo_kernel_nodes") as create,
+            fresh_cache(),
+        ):
+            torch._dynamo.reset()
+            fn = torch.compile(lambda x, y: (x.sum(-1), y.sum(-1)))
+            fn(torch.randn(4, 8), torch.randn(4, 16))
+        self.assertEqual(create.called, not batch_invariant)
+
 
 @unittest.skipUnless(HAS_TRITON, "needs triton for CompilationError")
 @instantiate_parametrized_tests

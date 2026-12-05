@@ -6572,7 +6572,10 @@ class Scheduler:
                 OrderedSet(V.graph.get_output_names()),
             )
 
-        if config.combo_kernels:
+        # Combo kernel subkernels share one config, and groups are split by
+        # numel, so under batch_invariant a row's reduction config would follow
+        # the batch.
+        if config.combo_kernels and not config.batch_invariant:
             with dynamo_timed(
                 "Scheduler.create_combo_kernel_nodes",
                 log_pt2_compile_event=True,

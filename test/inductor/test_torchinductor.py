@@ -21432,13 +21432,17 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         if self.device.lower() == "cpu":
             self.assertEqual(torch._inductor.metrics.generated_kernel_count, 4)
 
-        if self.device.lower() == "cuda":
+        # batch_invariant turns combo kernels off
+        if self.device.lower() == "cuda" and not config.batch_invariant:
             self.assertEqual(torch._inductor.metrics.generated_kernel_count, 2)
 
     @requires_gpu_and_triton
     @config.patch(combo_kernels=True)
     @torch._dynamo.config.patch(assume_static_by_default=False)
     def test_combo_kernel_store_mask(self):
+        if config.batch_invariant:
+            self.skipTest("batch_invariant turns combo kernels off")
+
         def fn(x):
             return (
                 x.mean(),
