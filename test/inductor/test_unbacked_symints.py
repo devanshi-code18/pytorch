@@ -15,7 +15,10 @@ from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FLASH_ATTENTION
+from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_FLASH_ATTENTION,
+    with_tf32_off,
+)
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     preserves_device_selection,
@@ -1759,6 +1762,85 @@ class TestUnbackedSymints(InductorTestCase):
                 torch.randn(4, 2, 16, 16, device=device),
                 torch.randn(2, 2, 16, 16, device=device),
             )
+
+    @parametrize(
+        "case",
+        [
+            # On CPU, layout_opt is always on for mkldnn convs and makes it fail.
+            "conv2d_3x3",
+            # The 1x1 weight's channels_last strides differ from contiguous only in
+            # size-1 dims, so require_stride_order would keep them.
+            "conv2d_1x1_channels_last",
+            # Where CPU uses Slow3d (macOS arm64), the grads are contiguous while
+            # the backward meta says channels_last_3d.
+            "conv3d_channels_last_3d",
+        ],
+    )
+    @with_tf32_off
+    def test_unbacked_batch_convolution(self, device, case):
+        conv_cls, kernel_size, memory_format = {
+            "conv2d_3x3": (torch.nn.Conv2d, 3, torch.contiguous_format),
+            "conv2d_1x1_channels_last": (torch.nn.Conv2d, 1, torch.channels_last),
+            "conv3d_channels_last_3d": (torch.nn.Conv3d, 3, torch.channels_last_3d),
+        }[case]
+        conv = conv_cls(3, 4, kernel_size, device=device)
+        conv = conv.to(memory_format=memory_format)
+        spatial = (6,) * (conv.weight.ndim - 2)
+        x = torch.randn(2, 3, *spatial, device=device)
+        x = x.to(memory_format=memory_format).requires_grad_()
+        x_ref = x.detach().clone().requires_grad_()
+        torch._dynamo.decorators.mark_unbacked(x, 0, min=1)
+        out = torch.compile(conv, fullgraph=True)(x)
+        out_ref = conv(x_ref)
+        self.assertEqual(out, out_ref)
+        grads = torch.autograd.grad(out.sum(), (x, conv.weight))
+        grads_ref = torch.autograd.grad(out_ref.sum(), (x_ref, conv.weight))
+        self.assertEqual(grads, grads_ref)
+
+    def test_unbacked_diagonal(self, device):
+        x = torch.randn(5, 7, device=device)
+        x1 = torch.randn(1, 7, device=device)
+        torch._dynamo.decorators.mark_unbacked(x, 0, min=1)
+        torch._dynamo.decorators.mark_unbacked(x1, 0, min=1)
+        for offset in (-2, 0, 3):
+            torch._dynamo.reset()
+            compiled = torch.compile(torch.diagonal, fullgraph=True)
+            self.assertEqual(compiled(x, offset), torch.diagonal(x, offset))
+            # One row: the diagonal at offset -2 is empty.
+            self.assertEqual(compiled(x1, offset), torch.diagonal(x1, offset))
+
+        # Both dims unbacked: the sign of u0 - 2 is unknown.
+        a = torch.randn(5, device=device)
+        torch._dynamo.decorators.mark_unbacked(a, 0, min=1)
+        fn = lambda t: torch.diagonal(t[:, None] * t[None, :], -2)  # noqa: E731
+        self.assertEqual(torch.compile(fn, fullgraph=True)(a), fn(a))
+
+    def test_unbacked_slice(self, device):
+        # Slice indices that _compute_slice_index resolves to an unbacked Min.
+        def slice_end(t, i):
+            return t[: round(i / 2 + 1)] + round(i / 2)
+
+        y = torch.zeros(5, dtype=torch.int, device=device)
+        torch._dynamo.decorators.mark_unbacked(y, 0, min=1)
+        compiled = torch.compile(slice_end, fullgraph=True, dynamic=True)
+        for i in range(1, 6):
+            self.assertEqual(compiled(y, i), slice_end(y, i))
+
+        def slice_start(a, b):
+            return torch.nn.functional.pad(b[a.shape[0] :], (0, 4))[:4]
+
+        a = torch.randn(4, device=device)
+        b = torch.randn(6, device=device)
+        torch._dynamo.decorators.mark_unbacked(a, 0, min=1)
+        torch._dynamo.decorators.mark_unbacked(b, 0, min=1)
+        out = torch.compile(slice_start, fullgraph=True)(a, b)
+        self.assertEqual(out, slice_start(a, b))
+
+        # start > end after resolution: the slice is empty.
+        z = torch.randn(7, 3, device=device)
+        torch._dynamo.decorators.mark_unbacked(z, 0, min=1)
+        out = torch.compile(lambda t: t[5:2] + 1, fullgraph=True)(z)
+        self.assertEqual(out, z[5:2] + 1)
 
     def test_reshape_indexer_fallback(self, device):
         # Reshape [6, 4] -> [8, 3]

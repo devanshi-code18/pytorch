@@ -1845,6 +1845,11 @@ def slice_(x, dim=0, start=0, end=sys.maxsize, step=1, clamp=True):
         if start_index is not None and end_index is not None:
             start, end = start_index, end_index
             ambiguous_slice = False
+            if has_free_unbacked_symbols((start, end)):
+                # Both indices are already in [0, size]; normalizing them again in
+                # SliceView would guard on the unbacked Min/Max they may contain.
+                end = _clamp_slice_end_to_start(end, start)
+                clamp = False
 
     if not ambiguous_slice:
         _, sym_storage = _register_unbacked_slice_size_bindings(
@@ -2737,21 +2742,15 @@ def diagonal(input, offset: int = 0, dim1: int = 0, dim2: int = 1):
 
     offset_negative = V.graph.sizevars.evaluate_expr(sympy.Lt(offset, 0))
     if offset_negative:
-        diag_size = V.graph.sizevars.evaluate_max(
-            V.graph.sizevars.evaluate_min(
-                original_shape[dim1] + offset,
-                original_shape[dim2],
-            ),
-            0,  # type: ignore[arg-type]
-        )
+        size1, size2 = original_shape[dim1] + offset, original_shape[dim2]
     else:
-        diag_size = V.graph.sizevars.evaluate_max(
-            V.graph.sizevars.evaluate_min(
-                original_shape[dim1],
-                original_shape[dim2] - offset,
-            ),
-            0,  # type: ignore[arg-type]
-        )
+        size1, size2 = original_shape[dim1], original_shape[dim2] - offset
+    if has_free_unbacked_symbols((size1, size2)):
+        # evaluate_min/evaluate_max cannot decide these comparisons soundly.
+        diag_size = Max(Min(size1, size2), 0)
+    else:
+        sizevars = V.graph.sizevars
+        diag_size = sizevars.evaluate_max(sizevars.evaluate_min(size1, size2), 0)  # type: ignore[arg-type]
 
     base_idx = (0, 0)
     if offset_negative:

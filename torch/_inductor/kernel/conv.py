@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, TypedDict
 import torch
 from torch._dynamo.device_interface import get_interface_for_device
 from torch._inductor.codegen.rocm.ck_conv_template import CKGroupedConvFwdTemplate
+from torch.fx.experimental.symbolic_shapes import has_free_unbacked_symbols
 
 from .. import config, ir
 from ..lowering import (
@@ -590,10 +591,19 @@ def convolution(
     x.realize()
     weight.realize()
 
-    # ndim can be 1 for convolution in models such as demucs
-    # TODO: check if it's beneficial to convert Conv1d to Conv2d and then
-    # apply channels last.
-    if V.graph.layout_opt and ndim == 2:
+    if has_free_unbacked_symbols(x.get_size()):
+        # Without size hints fake_impls.conv skips ATen's backend memory format
+        # choice and the meta kernel reports a contiguous output, while ATen picks
+        # the format from the input and weight strides. Exactly contiguous inputs
+        # make both contiguous; require_stride_order would keep a 1x1
+        # channels_last weight, which ATen still reads as channels_last.
+        x = ir.ExternKernel.require_contiguous(x)  # type: ignore[assignment]
+        weight = ir.ExternKernel.require_contiguous(weight)  # type: ignore[assignment]
+        layout = conv_layout(x, weight, None, **kwargs)
+    elif V.graph.layout_opt and ndim == 2:
+        # ndim can be 1 for convolution in models such as demucs
+        # TODO: check if it's beneficial to convert Conv1d to Conv2d and then
+        # apply channels last.
         V.graph.num_channels_last_conv += 1
         x = ir.ExternKernel.require_channels_last(x)  # type: ignore[assignment]
         # TODO maybe we can convert weights to channels last just once before
@@ -1145,6 +1155,15 @@ def convolution_backward_lowering(
             groups,
             output_mask,
         )
+
+    if has_free_unbacked_symbols(input.get_size()):
+        # Without size hints the backward meta takes the grads' format from the
+        # input and weight, which ATen does not always follow (CPU Slow3d returns
+        # contiguous grads). With contiguous inputs both are contiguous.
+        grad_out = ir.ExternKernel.require_contiguous(grad_out)  # type: ignore[assignment]
+        input = ir.ExternKernel.require_contiguous(input)  # type: ignore[assignment]
+        weight = ir.ExternKernel.require_contiguous(weight)  # type: ignore[assignment]
+        return fallback()
 
     if _nvidia_cuda_disables_triton_conv_bwd(device_type) and not (
         V.graph.layout_opt and ndim == 2
